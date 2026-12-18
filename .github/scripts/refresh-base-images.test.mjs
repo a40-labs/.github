@@ -357,3 +357,36 @@ test('the summary tabulates the bumps', async () => {
   assert.match(stepSummary(['d'], report, 2), new RegExp(`\\| \`d\` \\| \`gcr\\.io/distroless/static-debian12:nonroot\` \\| \`${OLD.static}\` \\| \`${NEW('2')}\` \\| 7 \\|`));
   assert.match(renderPrBody({ group: { severity: 'high', advisories: [], images: [] }, report }), /Unchanged — the tag still points at the pinned digest: `golang:1\.26\.4` in `d`\./);
 });
+
+test('select limits which pins are looked up, reported, or rewritten; default (omitted) is unchanged', async () => {
+  const mixed = `ARG GOLANG_VERSION=1.26.4\nFROM golang:\${GOLANG_VERSION}@${OLD.golang} AS build\nFROM \${UNSET_RUNTIME}@${OLD.static} AS mid\nFROM debian:bookworm-slim@${OLD.bookworm} AS run\n`;
+  const fs = fsMap({ 'dockerfiles/mixed.Dockerfile': mixed });
+  const seen = [];
+  const resolve = async (ref) => {
+    seen.push(`${ref.registry}/${ref.repository}:${ref.tag}`);
+    return NEW('e');
+  };
+  const report = await refreshDockerfiles(['dockerfiles/mixed.Dockerfile'], {
+    ...fs,
+    resolve,
+    select: (parsed) => parsed.registry === 'docker.io' && parsed.repository === 'library/golang' && (parsed.tag === '1.26.4' || parsed.tag.startsWith('1.26.4-')),
+  });
+  assert.deepEqual(seen, ['docker.io/library/golang:1.26.4'], 'non-selected pins are never looked up');
+  assert.deepEqual(report.bumps, [{ file: 'dockerfiles/mixed.Dockerfile', ref: 'golang', tag: '1.26.4', old: OLD.golang, new: NEW('e'), lines: [2] }]);
+  assert.deepEqual(report.current, []);
+  assert.deepEqual(report.skipped, [], 'non-selected unexpanded pins are not reported as skipped');
+  assert.deepEqual(report.failed, []);
+  assert.equal(fs.disk['dockerfiles/mixed.Dockerfile'], mixed.replace(OLD.golang, NEW('e')), 'non-selected digests stay untouched');
+
+  // Selected pin with an unexpanded variable IS still reported as skipped.
+  const unsetGo = `ARG GOLANG_VERSION=1.26.4\nFROM golang:\${GOLANG_VERSION}-alpine\${ALPINE_VERSION}@${OLD.golang} AS build\n`;
+  const fs2 = fsMap({ 'dockerfiles/go-unset.Dockerfile': unsetGo });
+  const r2 = await refreshDockerfiles(['dockerfiles/go-unset.Dockerfile'], {
+    ...fs2,
+    resolve,
+    select: (parsed) => parsed.registry === 'docker.io' && parsed.repository === 'library/golang' && parsed.tag.startsWith('1.26.4-'),
+  });
+  assert.equal(r2.skipped.length, 1);
+  assert.equal(r2.skipped[0].line, 2);
+  assert.match(r2.skipped[0].reason, /ALPINE_VERSION/);
+});
