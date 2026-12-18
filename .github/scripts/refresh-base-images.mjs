@@ -188,10 +188,11 @@ const isRelativePath = (p) => typeof p === 'string' && p.length > 0 && !p.starts
 
 /**
  * Refresh the digests in `files`. `read`/`write` default to the filesystem, `resolve` to the
- * registry lookup; each distinct ref is looked up once.
+ * registry lookup; each distinct ref is looked up once. When `select(parsed, pin)` is given,
+ * only pins for which it returns truthy are looked up, reported, or rewritten.
  * @returns {Promise<{bumps: object[], current: object[], skipped: object[], failed: object[], changed: string[]}>}
  */
-export async function refreshDockerfiles(files, { read = (p) => readFileSync(p, 'utf8'), write = (p, t) => writeFileSync(p, t), resolve = resolveDigest, dryRun = false } = {}) {
+export async function refreshDockerfiles(files, { read = (p) => readFileSync(p, 'utf8'), write = (p, t) => writeFileSync(p, t), resolve = resolveDigest, dryRun = false, select = null } = {}) {
   const report = { bumps: [], current: [], skipped: [], failed: [], changed: [] };
   const lookups = new Map();                                       // "registry/repository:tag" → Promise<digest>
   const lookup = (parsed) => {
@@ -204,13 +205,17 @@ export async function refreshDockerfiles(files, { read = (p) => readFileSync(p, 
     let text;
     try { text = read(file); } catch (e) { report.failed.push({ file, reason: `cannot read the file (${e.code || e.message})` }); continue; }
     const pins = findPins(text);
-    if (!pins.length) { report.skipped.push({ file, reason: 'no digest-pinned FROM or ARG' }); continue; }
+    if (!pins.length) {
+      if (!select) report.skipped.push({ file, reason: 'no digest-pinned FROM or ARG' });
+      continue;
+    }
     const lines = text.split('\n');
     const bumpsHere = new Map();                                   // "ref old" → bump
     for (const pin of pins) {
       const where = { file, line: pin.line, kind: pin.kind, raw: pin.raw };
-      if (pin.missing.length) { report.skipped.push({ ...where, reason: `\${${pin.missing[0]}} has no default in the file` }); continue; }
       const parsed = parseImageRef(pin.ref);
+      if (select && !select(parsed, pin)) continue;
+      if (pin.missing.length) { report.skipped.push({ ...where, reason: `\${${pin.missing[0]}} has no default in the file` }); continue; }
       if (!parsed.tag) { report.skipped.push({ ...where, ref: pin.ref, reason: 'no tag to refresh within' }); continue; }
       const got = await lookup(parsed);
       const image = pin.ref.slice(0, pin.ref.length - parsed.tag.length - 1);
