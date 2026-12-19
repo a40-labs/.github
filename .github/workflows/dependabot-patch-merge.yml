@@ -1,0 +1,264 @@
+# **Dependabot patch merge** — the reusable half of the weekly patch updates.
+#
+# Each repository carries a `.github/dependabot.yml` that asks Dependabot, once a week, for grouped
+# PRs of PATCH-level version bumps only (minor and major bumps are ignored there). A repository
+# that the owner lets merge these by itself also carries a thin caller,
+# `.github/workflows/dependabot-patch-merge.yml`, that runs this workflow on every event of a PR
+# Dependabot opened. Security fixes are NOT Dependabot's job here: agent-ops' patch routine
+# (cve-patch.yml beside this file) owns them, so Dependabot security updates stay off.
+#
+# HOW IT MERGES. This job never arms GitHub auto-merge: an armed PR can still change (a push, a
+# retarget) before GitHub merges it, and no later run can be relied on to disarm it in time.
+# Instead the job decides, WAITS until every required check on the checked commit has reported and
+# passed, decides again on the PR as it then is, and merges with GitHub's mergePullRequest mutation
+# and expectedHeadOid, which GitHub enforces atomically: if the head moved, the merge is refused. A
+# direct merge cannot queue or arm anything; on a branch that requires a merge queue it fails. A newer event on the PR cancels this run (concurrency below),
+# so the latest revision is always the one decided on. Nothing is left armed, so a run that fails
+# for any reason merges nothing.
+#
+# It leaves the PR for a person, with one comment saying why, when any of these hold — each is
+# checked here, not trusted to the caller, and any GitHub read that fails fails the job:
+#   - a person started this run (a re-run, a push to Dependabot's branch, an edit);
+#   - any dependency in it is not positively a patch bump (every entry of fetch-metadata's
+#     updated-dependencies must say semver-patch; an unclassified one does not qualify);
+#   - it touches `.github/workflows/`, either side of a rename (a CI change is reviewed by a
+#     person, the allowlist the CVE patch routine keeps; GITHUB_TOKEN may not merge one anyway);
+#   - its changed-file list cannot be read in full (GitHub lists at most 3,000 files);
+#   - it does not target the default branch, or that branch has no required status checks
+#     (branch protection AND rulesets, organisation rulesets included);
+#   - its required checks fail;
+#   - the repository is a40-labs/deploy or a40-labs/cloud (a merge there is an apply; a person
+#     always merges, as in the CVE routine);
+#   - the caller did not pass `auto_merge: true`.
+# A PR that Dependabot did not open is skipped silently: the job's `if` never starts it. Never make
+# this gate a required check (it would wait for itself). One residual window remains: a person
+# retargeting the PR between the last read and the merge call (milliseconds); GitHub's merge
+# mutation has no expected-base argument.
+#
+# WHO MERGES: GITHUB_TOKEN, so the merge is made by github-actions[bot] and GitHub starts NO
+# workflow for that push to main. That is deliberate: a patch bump does not by itself deploy a
+# website, publish a package or rebuild an image; it goes out with the next merge a person makes.
+# A repository whose push-to-main workflows must run on every merge should not call this.
+#
+# Caller guide: docs/dependabot-patch-updates.md.
+name: dependabot-patch-merge
+
+on:
+  workflow_call:
+    inputs:
+      auto_merge:
+        description: "Merge a qualifying PR once its required checks pass. False only comments."
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    # Every run on a PR Dependabot opened, including runs a person starts (a push to the branch, a
+    # re-run, an edit): those must be refused.
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    # Our own runners only (runner-policy): not an input, so no caller can pick a hosted one.
+    runs-on: a40-runner
+    # It waits for the PR's required checks (up to 100 minutes, then it comments), so it holds one
+    # of our runners for as long as the repository's CI takes.
+    timeout-minutes: 120
+    # One decision per PR: a newer event (a push, a retarget) cancels the older, waiting run.
+    concurrency:
+      group: dependabot-patch-merge-${{ github.repository }}-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    permissions:
+      contents: write        # merge
+      pull-requests: write   # merge, comment
+      checks: read           # wait for the required checks
+      statuses: read
+    steps:
+      - name: Read Dependabot's metadata
+        id: meta
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: "Ensure jq (portable: self-hosted images may not carry it; as in cve-scan.yml)"
+        env:
+          JQ_VERSION: "1.7.1"
+        run: |
+          set -euo pipefail
+          if command -v jq >/dev/null 2>&1; then echo "jq present: $(jq --version)"; exit 0; fi
+          case "$(uname -m)" in
+            x86_64)        arch=amd64 ;;
+            aarch64|arm64) arch=arm64 ;;
+            *) echo "::error::unsupported arch $(uname -m) for jq"; exit 1 ;;
+          esac
+          base="https://github.com/jqlang/jq/releases/download/jq-${JQ_VERSION}"
+          curl -fsSL -o "$RUNNER_TEMP/jq" "${base}/jq-linux-${arch}"
+          curl -fsSL -o "$RUNNER_TEMP/jq.sha256" "${base}/sha256sum.txt"
+          want=$(grep "jq-linux-${arch}" "$RUNNER_TEMP/jq.sha256" | awk '{print $1}' | head -n1)
+          got=$(sha256sum "$RUNNER_TEMP/jq" | awk '{print $1}')
+          [ -n "$want" ] && [ "$want" = "$got" ] || { echo "::error::jq checksum mismatch"; exit 1; }
+          chmod +x "$RUNNER_TEMP/jq"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      - name: Decide, wait for the required checks, and merge
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          BASE: ${{ github.event.pull_request.base.ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          ACTOR: ${{ github.actor }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          DEPS_JSON: ${{ steps.meta.outputs.updated-dependencies-json }}
+          AUTO_MERGE: ${{ inputs.auto_merge }}
+        run: |
+          # Fail closed: every GitHub read is an assignment under `set -e`, so a failed read
+          # fails the job rather than letting a check pass on an empty answer. Nothing is armed
+          # before the final merge, so a failed job merges nothing.
+          set -euo pipefail
+          marker="<!-- dependabot-patch-merge -->"
+          leave() {
+            echo "Leaving PR #$PR for a person: $1."
+            ours=$(gh api --paginate "repos/$REPO/issues/$PR/comments?per_page=100" \
+              -q '.[] | select(.user.login == "github-actions[bot]") | .body')
+            case "$ours" in
+              *"$marker"*) ;;
+              *) gh pr comment "$PR" -R "$REPO" --body "$marker
+          Not merging this automatically: $1. A person merges it." ;;
+            esac
+            exit 0
+          }
+
+          # The PR as it is now must be the revision and target this run was started for.
+          # Called in `if`, where errexit does not apply, so a failed read exits explicitly: it
+          # must fail the job, never read as "the PR moved on".
+          same_pr() {
+            live=$(gh api "repos/$REPO/pulls/$PR" -q '"\(.node_id) \(.head.sha) \(.base.ref) \(.state)"') || exit 1
+            read -r PR_NODE_ID live_rest <<<"$live"
+            [ "$live_rest" = "$HEAD_SHA $BASE open" ]
+          }
+          moved_on() { echo "PR #$PR moved on or closed (a push, a retarget); the run for it decides."; exit 0; }
+
+          # Everything that must hold to merge: who, what, where, which files, which checks.
+          check() {
+            [ "$ACTOR" = "dependabot[bot]" ] && [ "$TRIGGERING_ACTOR" = "dependabot[bot]" ] \
+              || leave "this run was started by $TRIGGERING_ACTOR, not by Dependabot"
+            not_patch=$(printf '%s' "${DEPS_JSON:-[]}" \
+              | jq -r 'if length == 0 then "no dependency metadata" else
+                  (map(select(.updateType != "version-update:semver-patch"))
+                   | map("\(.dependencyName) (\(.updateType // "unknown"))") | join(", "))
+                end')
+            [ -z "$not_patch" ] || leave "not every bump in it is a patch: $not_patch"
+            case "$REPO" in
+              a40-labs/deploy|a40-labs/cloud) leave "a merge in $REPO is an apply, so a person always merges here" ;;
+            esac
+            [ "$AUTO_MERGE" = "true" ] \
+              || leave "this repository has not switched on merging for patch updates"
+
+            default=$(gh api "repos/$REPO" -q '.default_branch')
+            [ "$BASE" = "$default" ] || leave "it targets \`$BASE\`, not \`$default\`"
+
+            # Every changed file, or none: the listing stops at 3,000 files, so compare counts.
+            # One line per file record; a rename lists its old path too, so both sides are checked.
+            changed=$(gh api "repos/$REPO/pulls/$PR" -q '.changed_files')
+            records=$(gh api --paginate "repos/$REPO/pulls/$PR/files?per_page=100" \
+              -q '.[] | [.filename, (.previous_filename // "")] | @tsv')
+            listed=$(printf '%s' "$records" | awk 'NF { n++ } END { print n + 0 }')
+            [ "$listed" = "$changed" ] \
+              || leave "only $listed of its $changed changed files could be read"
+            files=$(printf '%s\n' "$records" | tr '\t' '\n')
+            case $'\n'"$files" in
+              *$'\n'.github/workflows/*) leave "it changes \`.github/workflows/\`, which a person reviews" ;;
+            esac
+
+            # Required checks from branch protection AND from rulesets (organisation ones included),
+            # each with the app that must report it (null: any source, as GitHub reads it). The
+            # wait below needs every one of them reported and passed.
+            classic=$(gh api "repos/$REPO/branches/$BASE" -q '.protection.required_status_checks
+              | (.checks // ((.contexts // []) | map({context: ., app_id: null}))) | .[]
+              | {context, app: .app_id}')
+            ruled=$(gh api --paginate "repos/$REPO/rules/branches/$BASE?per_page=100" \
+              -q '.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[]?
+                | {context, app: .integration_id}')
+            REQUIRED=$(printf '%s\n%s\n' "$classic" "$ruled" | jq -sc 'unique')
+            [ "$REQUIRED" != "[]" ] \
+              || leave "\`$BASE\` has no required checks, so a merge would skip CI"
+          }
+
+          # One look at the checked commit: "ok" once every required check has reported and passed,
+          # "fail: <names>" once any has failed or been cancelled, else "pending". A required check
+          # that has not appeared yet is pending, not missing. A check run (the latest per app) and
+          # a commit status with the same name must BOTH pass; an app-bound requirement counts only
+          # that app's check runs. Never make this gate itself a required check: it would wait for
+          # itself until the deadline.
+          verdict() {
+            runs=$(gh api --paginate "repos/$REPO/commits/$HEAD_SHA/check-runs?per_page=100" \
+              -q '.check_runs[] | {name, id, status, conclusion, app: .app.id}') || exit 1
+            statuses=$(gh api --paginate "repos/$REPO/commits/$HEAD_SHA/status?per_page=100" \
+              -q '.statuses[] | {context, state}') || exit 1
+            jq -rn --argjson req "$REQUIRED" \
+              --slurpfile runs <(printf '%s' "$runs") --slurpfile st <(printf '%s' "$statuses") '
+              ($runs | group_by([.name, .app]) | map(max_by(.id)) | map({name, app, v:
+                (if .status != "completed" then "pending"
+                 elif (.conclusion | IN("success", "neutral", "skipped")) then "ok" else "fail" end)})) as $r
+              | ($st | map({name: .context, v:
+                (if .state == "success" then "ok" elif .state == "pending" then "pending" else "fail" end)})) as $s
+              | [$req[] | . as $q
+                  | [$r[] | select(.name == $q.context and ($q.app == null or .app == $q.app)) | .v] as $own
+                  | [$s[] | select(.name == $q.context) | .v] as $st_vs
+                  # What can satisfy it: runs of the bound app, or for an unbound check any run or
+                  # status. What can hold it back: any of those, and a same-name status even when
+                  # the check is bound to an app.
+                  | (if $q.app == null then $own + $st_vs else $own end) as $sat
+                  | ($own + $st_vs) as $vs
+                  | {name: $q.context, v: (if any($vs[]; . == "fail") then "fail"
+                      elif ($sat | length) > 0 and all($vs[]; . == "ok") then "ok" else "pending" end)}] as $all
+              | ($all | map(select(.v == "fail")) | map(.name)) as $failed
+              | if ($failed | length) > 0 then "fail: \($failed | join(", "))"
+                elif all($all[]; .v == "ok") then "ok" else "pending" end'
+          }
+
+          if ! same_pr; then moved_on; fi
+          check
+
+          # Wait for every required check on the checked commit, up to the deadline (kept inside
+          # the job's timeout so a stuck wait ends with a comment, not a killed job).
+          echo "Patch-only update: waiting for the required checks on $HEAD_SHA: $REQUIRED"
+          deadline=$(( $(date +%s) + ${CHECK_DEADLINE_SECONDS:-6000} ))
+          in_time() { [ "$(date +%s)" -lt "$deadline" ] || leave "its required checks did not finish in time"; }
+          while :; do
+            polls=0
+            while :; do
+              v=$(verdict)
+              [ "$v" = pending ] || break
+              if ! same_pr; then moved_on; fi
+              in_time
+              # Every ~5 minutes, decide again: a ruleset may have replaced a check still pending.
+              polls=$((polls + 1))
+              if [ $((polls % ${RECHECK_EVERY_POLLS:-10})) -eq 0 ]; then check; fi
+              sleep "${CHECK_INTERVAL_SECONDS:-30}"
+            done
+            # Still the PR this run was started for, before anything is said or decided about it.
+            if ! same_pr; then moved_on; fi
+            [ "$v" = ok ] || leave "its required checks did not pass (${v#fail: })"
+            in_time
+            # Decide again on the PR as it is now. If the required checks changed meanwhile (a new
+            # ruleset), wait for the new set too, within the same deadline.
+            before=$REQUIRED
+            check
+            [ "$REQUIRED" = "$before" ] && break
+            echo "The required checks changed while waiting; now waiting for: $REQUIRED"
+          done
+
+          # The last read of head and base is the call right before the merge; the merge itself is
+          # bound to the checked head by GitHub (expectedHeadOid). It is a direct merge mutation,
+          # which cannot queue or arm anything: on a branch that needs a merge queue it fails.
+          method=$(gh api "repos/$REPO" -q 'if .allow_squash_merge then "SQUASH" elif .allow_merge_commit then "MERGE" else "REBASE" end')
+          if ! same_pr; then moved_on; fi
+          echo "Required checks passed on $HEAD_SHA: merging ($method)."
+          gh api graphql -F id="$PR_NODE_ID" -F head="$HEAD_SHA" -F method="$method" -f query='
+            mutation($id: ID!, $head: GitObjectID!, $method: PullRequestMergeMethod!) {
+              mergePullRequest(input: {pullRequestId: $id, expectedHeadOid: $head, mergeMethod: $method}) {
+                pullRequest { merged }
+              }
+            }' -q '.data.mergePullRequest.pullRequest.merged' | grep -qx true
