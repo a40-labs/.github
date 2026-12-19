@@ -204,10 +204,15 @@ jobs:
               | ($st | map({name: .context, v:
                 (if .state == "success" then "ok" elif .state == "pending" then "pending" else "fail" end)})) as $s
               | [$req[] | . as $q
-                  | ([$r[] | select(.name == $q.context and ($q.app == null or .app == $q.app)) | .v]
-                     + (if $q.app == null then [$s[] | select(.name == $q.context) | .v] else [] end)) as $vs
+                  | [$r[] | select(.name == $q.context and ($q.app == null or .app == $q.app)) | .v] as $own
+                  | [$s[] | select(.name == $q.context) | .v] as $st_vs
+                  # What can satisfy it: runs of the bound app, or for an unbound check any run or
+                  # status. What can hold it back: any of those, and a same-name status even when
+                  # the check is bound to an app.
+                  | (if $q.app == null then $own + $st_vs else $own end) as $sat
+                  | ($own + $st_vs) as $vs
                   | {name: $q.context, v: (if any($vs[]; . == "fail") then "fail"
-                      elif ($vs | length) > 0 and all($vs[]; . == "ok") then "ok" else "pending" end)}] as $all
+                      elif ($sat | length) > 0 and all($vs[]; . == "ok") then "ok" else "pending" end)}] as $all
               | ($all | map(select(.v == "fail")) | map(.name)) as $failed
               | if ($failed | length) > 0 then "fail: \($failed | join(", "))"
                 elif all($all[]; .v == "ok") then "ok" else "pending" end'
@@ -222,11 +227,15 @@ jobs:
           deadline=$(( $(date +%s) + ${CHECK_DEADLINE_SECONDS:-6000} ))
           in_time() { [ "$(date +%s)" -lt "$deadline" ] || leave "its required checks did not finish in time"; }
           while :; do
+            polls=0
             while :; do
               v=$(verdict)
               [ "$v" = pending ] || break
               if ! same_pr; then moved_on; fi
               in_time
+              # Every ~5 minutes, decide again: a ruleset may have replaced a check still pending.
+              polls=$((polls + 1))
+              if [ $((polls % ${RECHECK_EVERY_POLLS:-10})) -eq 0 ]; then check; fi
               sleep "${CHECK_INTERVAL_SECONDS:-30}"
             done
             # Still the PR this run was started for, before anything is said or decided about it.

@@ -11,7 +11,8 @@ A repository that may merge these PRs by itself also carries a thin caller of
 [`dependabot-patch-merge.yml`](../.github/workflows/dependabot-patch-merge.yml). It checks the PR,
 waits until every required check on that commit has reported and passed (a check that has not
 appeared yet is waited for; a check bound to an app counts only that app's runs; a check run and a
-commit status of the same name must both pass; checks a ruleset adds meanwhile are waited for too), checks the PR again as it then is, and merges exactly the commit it
+commit status of the same name must both pass; the required set is read again every five
+minutes and after a pass, so checks a ruleset adds or replaces meanwhile are followed), checks the PR again as it then is, and merges exactly the commit it
 checked with GitHub's `mergePullRequest` and `expectedHeadOid` (GitHub refuses the merge if the
 head moved). It never arms auto-merge and never queues, so nothing is left for a later push or
 retarget to ride on, and a newer event on the PR cancels a waiting run. The one remaining window
@@ -51,7 +52,9 @@ starts the job at all. Any GitHub read that fails fails the job, and a failed jo
 
 The job waits on one of our runners while the PR's CI runs; after 100 minutes it comments and
 stops. Never make the gate itself a required check: it would wait for itself. A repository that
-requires a merge queue on `main` cannot use it: the direct merge fails there.
+requires a merge queue on `main` cannot use it: the direct merge fails there. The wait reads checks on the PR's head commit,
+where `pull_request` workflows report; CI that reports only on GitHub's test merge commit would
+time out here and leave the PR for a person.
 
 ## A merge it makes starts no workflow
 

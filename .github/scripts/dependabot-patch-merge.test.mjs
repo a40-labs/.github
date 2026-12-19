@@ -166,6 +166,22 @@ test('an app-bound requirement counts only that app\'s check runs', () => {
   assert.equal(r.merges.length, 1, r.out);
 });
 
+test('an app-bound check also waits for a pending commit status of the same name', () => {
+  const r = run({}, { classic: 0, rules: ruleset({ context: 'ci', integration_id: 15368 }),
+    polls: [[[{ ...ok('ci'), app: { id: 15368 } }], [{ context: 'ci', state: 'pending' }]],
+            [[{ ...ok('ci'), app: { id: 15368 } }], [{ context: 'ci', state: 'success' }]]] });
+  assert.equal(r.status, 0, r.out);
+  assert.equal(r.polls, 2, r.out);
+  assert.equal(r.merges.length, 1, r.out);
+});
+
+test('a pending check that a ruleset replaces during the wait is no longer waited for', () => {
+  const r = run({ RECHECK_EVERY_POLLS: '1', CHECK_DEADLINE_SECONDS: '5' }, { classic: 0, rules: ruleset('ci'), rulesAfter: ruleset('build'),
+    polls: [[[running('ci'), ok('build', 2)], []]] });
+  assert.equal(r.status, 0, r.out);
+  assert.equal(r.merges.length, 1, r.out);
+});
+
 test('a passing check run does not hide a failed commit status of the same name', () => {
   const r = run({}, { polls: [[[ok('ci')], [{ context: 'ci', state: 'failure' }]]] });
   assert.deepEqual(r.merges, [], r.out);
