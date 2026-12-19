@@ -9,10 +9,13 @@ which reads the same Dependabot alerts.
 
 A repository that may merge these PRs by itself also carries a thin caller of
 [`dependabot-patch-merge.yml`](../.github/workflows/dependabot-patch-merge.yml). It checks the PR,
-waits for its required checks, checks it again as it then is, and merges exactly the commit it
-checked (`--match-head-commit`; GitHub refuses the merge if the head moved). It never arms GitHub
-auto-merge, so nothing is left armed for a later push or retarget to ride on, and a newer event on
-the PR cancels a waiting run.
+waits until every required check on that commit has reported and passed (a check that has not
+appeared yet is waited for), checks the PR again as it then is, and merges exactly the commit it
+checked with GitHub's `mergePullRequest` and `expectedHeadOid` (GitHub refuses the merge if the
+head moved). It never arms auto-merge and never queues, so nothing is left for a later push or
+retarget to ride on, and a newer event on the PR cancels a waiting run. The one remaining window
+is a person retargeting the PR in the milliseconds between the last read and the merge call:
+GitHub's merge has no expected-base argument.
 
 ## Which repositories merge themselves
 
@@ -45,8 +48,9 @@ It says why in one comment on the PR. A run that finds the PR has moved on (a pu
 merges nothing and leaves the decision to the newer run. A PR that Dependabot did not open never
 starts the job at all. Any GitHub read that fails fails the job, and a failed job merges nothing.
 
-The job waits on one of our runners while the PR's CI runs (up to two hours). A repository that
-calls it must not require a merge queue on `main`: the merge is a direct one.
+The job waits on one of our runners while the PR's CI runs; after 100 minutes it comments and
+stops. Never make the gate itself a required check: it would wait for itself. A repository that
+requires a merge queue on `main` cannot use it: the direct merge fails there.
 
 ## A merge it makes starts no workflow
 

@@ -1,9 +1,10 @@
 // node --test ".github/scripts/*.test.mjs" — dependabot-patch-merge.yml's "Decide and act" script, read
 // as text (no YAML parser: zero dependencies) and run for real under bash against a stubbed `gh`.
 // The stub answers each endpoint with representative JSON and applies the script's own `-q` filter
-// with jq, so a wrong query fails here too. `gh pr checks` is the wait for the required checks; it
-// can be made to fail, and the PR can be made to move (a push, a retarget) while it "runs". Every
-// case asserts what the script did: merged (bound to the checked commit), commented, or failed.
+// with jq, so a wrong query fails here too. The checked commit's check runs and statuses are a
+// sequence of snapshots, one per poll, so a wait can be pending, then pass or fail; the PR can be
+// made to move (a push, a retarget) after the first poll. Every case asserts what the script did:
+// merged through mergePullRequest bound to the checked head, commented, or failed.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -34,8 +35,11 @@ function decideScript() {
 // `gh api [--paginate] <endpoint> -q <filter>` → jq -r <filter> over the endpoint's fixture.
 // FAIL_<NAME>=1 makes that read fail. Every call is logged, one per line.
 const STUB = `#!/bin/bash
-printf '%s\\n' "$*" >> "$STUB_LOG"
+args="$*"; printf '%s\\n' "\${args//$'\\n'/ }" >> "$STUB_LOG"
 fail() { [ "\${!1:-}" = 1 ] && { echo "stub: $1" >&2; exit 1; }; return 0; }
+if [ "$1 $2" = "api graphql" ]; then
+  fail FAIL_MERGE; echo "\${STUB_MERGED:-true}"; exit 0
+fi
 if [ "$1" = api ]; then
   shift; [ "$1" = --paginate ] && shift
   ep=$1; shift; [ "$1" = -q ] || { echo "stub: no -q" >&2; exit 9; }
@@ -43,6 +47,13 @@ if [ "$1" = api ]; then
     */pulls/*/files*) fail FAIL_FILES; f=files ;;
     */issues/*/comments*) fail FAIL_COMMENTS; f=comments ;;
     */pulls/*) fail FAIL_PR; f=pr ;;
+    */commits/*/check-runs*|*/commits/*/status*)
+      fail FAIL_CHECKS
+      n=$(cat "$STUB_DIR/polls" 2>/dev/null || echo 0)
+      case "$ep" in */check-runs*) kind=runs ;; *) kind=statuses; echo $((n + 1)) > "$STUB_DIR/polls" ;; esac
+      [ "$n" -ge "\${STUB_SWAP_AT:-1}" ] && [ -f "$STUB_DIR/pr.after.json" ] && mv "$STUB_DIR/pr.after.json" "$STUB_DIR/pr.json"
+      last=$(ls "$STUB_DIR" | grep -c "^$kind\\.")
+      i=$(( n < last ? n : last - 1 )); f="$kind.$i" ;;
     */rules/branches/*) fail FAIL_RULES; f=rules ;;
     */branches/*) fail FAIL_BRANCH; f=branch ;;
     repos/*/*) f=repo ;;
@@ -50,17 +61,16 @@ if [ "$1" = api ]; then
   esac
   exec jq -r "$2" "$STUB_DIR/$f.json"
 fi
-if [ "$1 $2" = "pr checks" ]; then
-  [ -f "$STUB_DIR/pr.after.json" ] && mv "$STUB_DIR/pr.after.json" "$STUB_DIR/pr.json"
-  exit "\${STUB_CHECKS_EXIT:-0}"
-fi
-case "$1 $2" in "pr comment"|"pr merge") exit 0 ;; esac
+case "$1 $2" in "pr comment") exit 0 ;; esac
 echo "stub: unexpected gh $*" >&2; exit 9
 `;
 
 function fixtures(o) {
   const files = o.files ?? [{ filename: 'package.json' }, { filename: 'pnpm-lock.yaml' }];
-  const pr = (head, base) => ({ head: { sha: head }, base: { ref: base }, state: 'open', changed_files: o.changed ?? files.length });
+  const pr = (head, base) => ({ node_id: 'PR_node7', head: { sha: head }, base: { ref: base }, state: 'open', changed_files: o.changed ?? files.length });
+  // Snapshots of the checked commit, one per poll: [check runs, statuses]. Default: both required
+  // checks ("ci" twice in protection) pass at once.
+  const polls = o.polls ?? [[[{ name: 'ci', id: 1, status: 'completed', conclusion: 'success' }], []]];
   return {
     pr: pr(o.liveHead ?? HEAD, o.liveBase ?? 'main'),
     ...(o.afterChecks ? { 'pr.after': pr(o.afterChecks.head ?? HEAD, o.afterChecks.base ?? 'main') } : {}),
@@ -70,6 +80,10 @@ function fixtures(o) {
     rules: o.rules ?? [],
     comments: (o.comments ?? []).map(([login, body]) => ({ user: { login }, body })),
     repo: { default_branch: 'main', allow_squash_merge: true, allow_merge_commit: false },
+    ...Object.fromEntries(polls.flatMap(([runs, statuses], i) => [
+      [`runs.${i}`, { total_count: runs.length, check_runs: runs }],
+      [`statuses.${i}`, { state: 'x', statuses }],
+    ])),
   };
 }
 
@@ -92,26 +106,52 @@ function run(env = {}, o = {}) {
           { dependencyName: 'vite', updateType: 'version-update:semver-patch' },
           { dependencyName: 'zod', updateType: 'version-update:semver-patch' },
         ]),
-        AUTO_MERGE: 'true',
+        AUTO_MERGE: 'true', CHECK_INTERVAL_SECONDS: '0', STUB_SWAP_AT: String(o.afterChecks?.at ?? 1),
         ...env,
       },
     });
     const calls = readFileSync(log, 'utf8').split('\n');
     return {
       status: r.status, out: r.stdout + r.stderr,
-      merges: calls.filter((c) => c.startsWith('pr merge')),
-      waited: calls.some((c) => c.startsWith('pr checks')),
+      merges: calls.filter((c) => c.startsWith('api graphql')),
+      polls: calls.filter((c) => c.includes('/check-runs')).length,
       commented: calls.some((c) => c.startsWith('pr comment')),
     };
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
 
+const MERGE = `api graphql -F id=PR_node7 -F head=${HEAD} -F method=SQUASH -f query=`;
+const PENDING = [[{ name: 'ci', id: 1, status: 'in_progress', conclusion: null }], []];
+const PASSED = [[{ name: 'ci', id: 1, status: 'completed', conclusion: 'success' }], []];
+const ok = (name, id = 1) => ({ name, id, status: 'completed', conclusion: 'success' });
+const running = (name, id = 1) => ({ name, id, status: 'in_progress', conclusion: null });
+
 test('a patch-only PR waits for its required checks, then merges exactly the checked commit', () => {
   const r = run();
   assert.equal(r.status, 0, r.out);
-  assert.ok(r.waited, r.out);
-  assert.deepEqual(r.merges, [`pr merge 7 -R a40-labs/shubo --squash --match-head-commit ${HEAD}`], r.out);
+  assert.equal(r.merges.length, 1, r.out);
+  assert.ok(r.merges[0].startsWith(MERGE) && r.merges[0].includes('mergePullRequest') && r.merges[0].includes('expectedHeadOid: $head'), r.merges[0]);
   assert.ok(!r.commented, r.out);
+});
+
+test('it keeps waiting while a required check is running or has not appeared yet', () => {
+  const r = run({}, { classic: 0, rules: [{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'ci' }, { context: 'deploy-preview' }] } }],
+    polls: [[[], []], [[running('ci')], []], [[ok('ci')], [{ context: 'deploy-preview', state: 'pending' }]], [[ok('ci')], [{ context: 'deploy-preview', state: 'success' }]]] });
+  assert.equal(r.status, 0, r.out);
+  assert.equal(r.polls, 4, r.out);
+  assert.equal(r.merges.length, 1, r.out);
+});
+
+test('only the latest run of a re-run check counts', () => {
+  const r = run({}, { polls: [[[{ name: 'ci', id: 1, status: 'completed', conclusion: 'failure' }, ok('ci', 2)], []]] });
+  assert.equal(r.merges.length, 1, r.out);
+});
+
+test('a refused merge (head moved at the last moment, or a merge queue) fails the job', () => {
+  const r = run({ STUB_MERGED: 'false' });
+  assert.notEqual(r.status, 0, r.out);
+  const f = run({ FAIL_MERGE: '1' });
+  assert.notEqual(f.status, 0, f.out);
 });
 
 test('required checks from a ruleset alone count', () => {
@@ -135,7 +175,10 @@ for (const [name, env, o, why] of [
   ['no required checks anywhere', {}, { classic: 0 }, /no required checks/],
   ['a ruleset rule that requires no checks', {}, { classic: 0, rules: [{ type: 'required_status_checks', parameters: { required_status_checks: [] } }] }, /no required checks/],
   ['a repository that has not opted in', { AUTO_MERGE: 'false' }, {}, /not switched on/],
-  ['failed required checks', { STUB_CHECKS_EXIT: '1' }, {}, /required checks did not pass/],
+  ['a failed required check', {}, { polls: [[[running('ci')], []], [[{ name: 'ci', id: 1, status: 'completed', conclusion: 'failure' }], []]] }, /did not pass \(ci\)/],
+  ['a cancelled required check', {}, { polls: [[[{ name: 'ci', id: 1, status: 'completed', conclusion: 'cancelled' }], []]] }, /did not pass \(ci\)/],
+  ['a failed required status', {}, { classic: 0, rules: [{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'lint' }] } }], polls: [[[], [{ context: 'lint', state: 'error' }]]] }, /did not pass \(lint\)/],
+  ['required checks that never finish', { CHECK_DEADLINE_SECONDS: '0' }, { polls: [[[running('ci')], []]] }, /did not finish in time/],
 ]) {
   test(`leaves the PR with one comment: ${name}`, () => {
     const r = run(env, o);
@@ -148,7 +191,7 @@ for (const [name, env, o, why] of [
 
 test('a refusal is decided before waiting for CI', () => {
   const r = run({ AUTO_MERGE: 'false' });
-  assert.ok(!r.waited, r.out);
+  assert.equal(r.polls, 0, r.out);
 });
 
 test('comments only once per PR, counting only the bot\'s own comment', () => {
@@ -162,8 +205,12 @@ test('comments only once per PR, counting only the bot\'s own comment', () => {
 
 for (const [name, o] of [
   ['a PR that moved on before the run started', { liveHead: 'b'.repeat(40) }],
-  ['a push while the checks ran', { afterChecks: { head: 'b'.repeat(40) } }],
-  ['a retarget while the checks ran', { afterChecks: { base: 'release' } }],
+  // Second of three polls: the PR changes while its checks are still pending.
+  ['a push while the checks ran', { polls: [PENDING, PENDING, PASSED], afterChecks: { head: 'b'.repeat(40), at: 1 } }],
+  ['a retarget while the checks ran', { polls: [PENDING, PENDING, PASSED], afterChecks: { base: 'release', at: 1 } }],
+  // On the poll that passes: the PR changes after the wait, before the merge call.
+  ['a push just before the merge', { polls: [PENDING, PASSED], afterChecks: { head: 'b'.repeat(40), at: 1 } }],
+  ['a retarget just before the merge', { polls: [PENDING, PASSED], afterChecks: { base: 'release', at: 1 } }],
 ]) {
   test(`merges nothing and leaves it to the newer run: ${name}`, () => {
     const r = run({}, o);
@@ -173,18 +220,13 @@ for (const [name, o] of [
   });
 }
 
-for (const failing of ['FAIL_FILES', 'FAIL_BRANCH', 'FAIL_RULES']) {
+for (const failing of ['FAIL_PR', 'FAIL_FILES', 'FAIL_BRANCH', 'FAIL_RULES', 'FAIL_CHECKS']) {
   test(`a failed GitHub read fails the job and merges nothing: ${failing}`, () => {
     const r = run({ [failing]: '1' });
     assert.notEqual(r.status, 0, r.out);
     assert.deepEqual(r.merges, [], r.out);
   });
 }
-
-test('a failed PR read merges nothing', () => {
-  const r = run({ FAIL_PR: '1' });
-  assert.deepEqual(r.merges, [], r.out);
-});
 
 test('a failed comment lookup fails the job instead of commenting blindly', () => {
   const r = run({ AUTO_MERGE: 'false', FAIL_COMMENTS: '1' });
@@ -197,6 +239,6 @@ test('the job runs on every Dependabot PR, on our own runner, and a newer event 
   assert.match(wf, /\n {4}if: github\.event\.pull_request\.user\.login == 'dependabot\[bot\]'\n/);
   assert.match(wf, /\n {4}runs-on: a40-runner\n/);
   assert.doesNotMatch(wf, /inputs\.runner/);
-  assert.doesNotMatch(wf, /--auto\b/);
+  assert.doesNotMatch(wf, /--auto\b|gh pr merge|gh pr checks/);
   assert.match(wf, /\n {6}group: dependabot-patch-merge-\$\{\{ github\.repository \}\}-\$\{\{ github\.event\.pull_request\.number \}\}\n {6}cancel-in-progress: true\n/);
 });

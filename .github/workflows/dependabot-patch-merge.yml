@@ -9,9 +9,10 @@
 #
 # HOW IT MERGES. This job never arms GitHub auto-merge: an armed PR can still change (a push, a
 # retarget) before GitHub merges it, and no later run can be relied on to disarm it in time.
-# Instead the job decides, WAITS for the PR's required checks itself, decides again on the PR as it
-# then is, and merges directly with `--match-head-commit`, which GitHub enforces atomically: if the
-# head moved, the merge is refused. A newer event on the PR cancels this run (concurrency below),
+# Instead the job decides, WAITS until every required check on the checked commit has reported and
+# passed, decides again on the PR as it then is, and merges with GitHub's mergePullRequest mutation
+# and expectedHeadOid, which GitHub enforces atomically: if the head moved, the merge is refused. A
+# direct merge cannot queue or arm anything; on a branch that requires a merge queue it fails. A newer event on the PR cancels this run (concurrency below),
 # so the latest revision is always the one decided on. Nothing is left armed, so a run that fails
 # for any reason merges nothing.
 #
@@ -29,8 +30,10 @@
 #   - the repository is a40-labs/deploy or a40-labs/cloud (a merge there is an apply; a person
 #     always merges, as in the CVE routine);
 #   - the caller did not pass `auto_merge: true`.
-# A PR that Dependabot did not open is skipped silently: the job's `if` never starts it. A branch
-# that requires a merge queue cannot take a direct merge, so such a repository should not call this.
+# A PR that Dependabot did not open is skipped silently: the job's `if` never starts it. Never make
+# this gate a required check (it would wait for itself). One residual window remains: a person
+# retargeting the PR between the last read and the merge call (milliseconds); GitHub's merge
+# mutation has no expected-base argument.
 #
 # WHO MERGES: GITHUB_TOKEN, so the merge is made by github-actions[bot] and GitHub starts NO
 # workflow for that push to main. That is deliberate: a patch bump does not by itself deploy a
@@ -58,7 +61,8 @@ jobs:
     if: github.event.pull_request.user.login == 'dependabot[bot]'
     # Our own runners only (runner-policy): not an input, so no caller can pick a hosted one.
     runs-on: a40-runner
-    # It waits for the PR's required checks, so it lives as long as the repository's CI.
+    # It waits for the PR's required checks (up to 100 minutes, then it comments), so it holds one
+    # of our runners for as long as the repository's CI takes.
     timeout-minutes: 120
     # One decision per PR: a newer event (a push, a retarget) cancels the older, waiting run.
     concurrency:
@@ -126,10 +130,14 @@ jobs:
           }
 
           # The PR as it is now must be the revision and target this run was started for.
+          # Called in `if`, where errexit does not apply, so a failed read exits explicitly: it
+          # must fail the job, never read as "the PR moved on".
           same_pr() {
-            live=$(gh api "repos/$REPO/pulls/$PR" -q '"\(.head.sha) \(.base.ref) \(.state)"')
-            [ "$live" = "$HEAD_SHA $BASE open" ]
+            live=$(gh api "repos/$REPO/pulls/$PR" -q '"\(.node_id) \(.head.sha) \(.base.ref) \(.state)"') || exit 1
+            read -r PR_NODE_ID live_rest <<<"$live"
+            [ "$live_rest" = "$HEAD_SHA $BASE open" ]
           }
+          moved_on() { echo "PR #$PR moved on or closed (a push, a retarget); the run for it decides."; exit 0; }
 
           # Everything that must hold to merge: who, what, where, which files, which checks.
           check() {
@@ -163,27 +171,68 @@ jobs:
               *$'\n'.github/workflows/*) leave "it changes \`.github/workflows/\`, which a person reviews" ;;
             esac
 
-            # Required checks from branch protection AND from rulesets (organisation ones included).
-            classic=$(gh api "repos/$REPO/branches/$BASE" -q '(.protection.required_status_checks.contexts // []) | length')
+            # Required checks, by name, from branch protection AND from rulesets (organisation ones
+            # included). The wait below needs every one of them, reported and passed.
+            classic=$(gh api "repos/$REPO/branches/$BASE" -q '(.protection.required_status_checks.contexts // [])[]')
             ruled=$(gh api --paginate "repos/$REPO/rules/branches/$BASE?per_page=100" \
-              -q '[.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[]?] | length' \
-              | awk '{ n += $1 } END { print n + 0 }')
-            [ "$classic" -gt 0 ] || [ "$ruled" -gt 0 ] \
+              -q '.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[]?.context')
+            REQUIRED=$(printf '%s\n%s\n' "$classic" "$ruled" | jq -Rsc 'split("\n") | map(select(length > 0)) | unique')
+            [ "$REQUIRED" != "[]" ] \
               || leave "\`$BASE\` has no required checks, so a merge would skip CI"
           }
 
-          same_pr || { echo "PR #$PR moved on or closed since this run started; a newer run decides."; exit 0; }
+          # One look at the checked commit: "ok" once every required check has reported and passed,
+          # "fail: <names>" once any has failed or been cancelled, else "pending". A required check
+          # that has not appeared yet is pending, not missing. Never make this gate itself a
+          # required check: it would wait for itself until the deadline.
+          verdict() {
+            runs=$(gh api --paginate "repos/$REPO/commits/$HEAD_SHA/check-runs?per_page=100" \
+              -q '.check_runs[] | {name, id, status, conclusion}') || exit 1
+            statuses=$(gh api --paginate "repos/$REPO/commits/$HEAD_SHA/status?per_page=100" \
+              -q '.statuses[] | {context, state}') || exit 1
+            jq -rn --argjson req "$REQUIRED" \
+              --slurpfile runs <(printf '%s' "$runs") --slurpfile st <(printf '%s' "$statuses") '
+              ($runs | group_by(.name) | map(max_by(.id)) | map({key: .name, value:
+                (if .status != "completed" then "pending"
+                 elif (.conclusion | IN("success", "neutral", "skipped")) then "ok" else "fail" end)}) | from_entries) as $r
+              | ($st | map({key: .context, value:
+                (if .state == "success" then "ok" elif .state == "pending" then "pending" else "fail" end)}) | from_entries) as $s
+              | [$req[] | {name: ., v: ($r[.] // $s[.] // "pending")}] as $all
+              | ($all | map(select(.v == "fail")) | map(.name)) as $failed
+              | if ($failed | length) > 0 then "fail: \($failed | join(", "))"
+                elif all($all[]; .v == "ok") then "ok" else "pending" end'
+          }
+
+          if ! same_pr; then moved_on; fi
           check
 
-          echo "Patch-only update: waiting for the required checks on ${HEAD_SHA}."
-          if ! gh pr checks "$PR" -R "$REPO" --required --watch --fail-fast --interval 30; then
-            same_pr || { echo "PR #$PR moved on while its checks ran; a newer run decides."; exit 0; }
-            leave "its required checks did not pass"
+          # Wait for every required check on the checked commit, up to the deadline (kept inside
+          # the job's timeout so a stuck wait ends with a comment, not a killed job).
+          echo "Patch-only update: waiting for the required checks on $HEAD_SHA: $REQUIRED"
+          deadline=$(( $(date +%s) + ${CHECK_DEADLINE_SECONDS:-6000} ))
+          while :; do
+            v=$(verdict)
+            [ "$v" = pending ] || break
+            if ! same_pr; then moved_on; fi
+            [ "$(date +%s)" -lt "$deadline" ] || leave "its required checks did not finish in time"
+            sleep "${CHECK_INTERVAL_SECONDS:-30}"
+          done
+          if [ "$v" != ok ]; then
+            if ! same_pr; then moved_on; fi
+            leave "its required checks did not pass (${v#fail: })"
           fi
 
-          # Decide again on the PR as it is now, then merge exactly the commit that was checked.
-          same_pr || { echo "PR #$PR moved on while its checks ran; a newer run decides."; exit 0; }
+          # Decide again on the PR as it is now. The last read of head and base is the call right
+          # before the merge; the merge itself is bound to the checked head by GitHub
+          # (expectedHeadOid). It is a direct merge mutation, which cannot queue or arm anything:
+          # on a branch that needs a merge queue it simply fails.
           check
-          method=$(gh api "repos/$REPO" -q 'if .allow_squash_merge then "--squash" elif .allow_merge_commit then "--merge" else "--rebase" end')
-          echo "Required checks passed on ${HEAD_SHA}: merging ($method)."
-          gh pr merge "$PR" -R "$REPO" "$method" --match-head-commit "$HEAD_SHA"
+          method=$(gh api "repos/$REPO" -q 'if .allow_squash_merge then "SQUASH" elif .allow_merge_commit then "MERGE" else "REBASE" end')
+          if ! same_pr; then moved_on; fi
+          echo "Required checks passed on $HEAD_SHA: merging ($method)."
+          gh api graphql -F id="$PR_NODE_ID" -F head="$HEAD_SHA" -F method="$method" -f query='
+            mutation($id: ID!, $head: GitObjectID!, $method: PullRequestMergeMethod!) {
+              mergePullRequest(input: {pullRequestId: $id, expectedHeadOid: $head, mergeMethod: $method}) {
+                pullRequest { merged }
+              }
+            }' -q '.data.mergePullRequest.pullRequest.merged' | grep -qx true
