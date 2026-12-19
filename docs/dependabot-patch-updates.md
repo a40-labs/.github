@@ -1,9 +1,10 @@
 # Weekly Dependabot patch updates
 
 Every A40 repository with a package manifest carries a `.github/dependabot.yml` that asks
-Dependabot, once a week, for **one grouped PR per ecosystem holding patch-level bumps only**.
-Minor and major bumps are ignored there, and Dependabot security updates stay off: security
-fixes belong to agent-ops' CVE patch routine ([`cve-patch-caller.md`](cve-patch-caller.md)),
+Dependabot, once a week, for **grouped PRs holding patch-level bumps only**: one per ecosystem
+and manifest folder (a repository with several `package.json` folders gets one per folder).
+Minor and major bumps are ignored there. Dependabot *security* updates are a separate repository
+setting, and it stays off in every A40 repository: security fixes belong to agent-ops' CVE patch routine ([`cve-patch-caller.md`](cve-patch-caller.md)),
 which reads the same Dependabot alerts.
 
 A repository that may merge these PRs by itself also carries a thin caller of
@@ -25,14 +26,20 @@ To move a repository to the left column, add the caller below with `auto_merge: 
 
 ## The workflow leaves a PR for a person when
 
-- the PR is not Dependabot's (author and actor must both be `dependabot[bot]`);
+- a person started the run (a re-run): only a run Dependabot itself started may merge;
 - any bump in it is larger than a patch;
 - it changes `.github/workflows/` (so GitHub Actions bumps are always reviewed);
-- `main` has no required status checks;
+- `main` has no required status checks, from branch protection or from any ruleset;
 - the repository is `deploy` or `cloud`;
 - the caller did not pass `auto_merge: true`.
 
-It says why in one comment on the PR.
+It says why in one comment on the PR. A PR that Dependabot did not open never starts the job at
+all. Any GitHub read that fails or comes back incomplete (the changed-file list stops at 3,000
+files) fails the job, so nothing is merged on a guess.
+
+A repository that calls it must allow auto-merge (Settings → General → Allow auto-merge; every
+A40 repository does today) and must not require a merge queue on `main`: `GITHUB_TOKEN` cannot
+put a PR in a merge queue.
 
 ## A merge it makes starts no workflow
 
