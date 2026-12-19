@@ -11,7 +11,8 @@
 # REQUIRED checks pass. It leaves the PR for a person, with a comment saying why, when any of
 # these hold — every one is checked here, not trusted to the caller, and any GitHub read that
 # fails or comes back incomplete fails the job (it never merges on a guess):
-#   - a person started this run (a re-run): only a run Dependabot itself started may merge;
+#   - a person started this run (a re-run, or a push to Dependabot's branch): only a run that
+#     Dependabot itself started may merge;
 #   - any bump in it is larger than a patch (dependabot/fetch-metadata reports the largest);
 #   - it touches `.github/workflows/` (a CI change is reviewed by a person, the same allowlist
 #     the CVE patch routine keeps; GITHUB_TOKEN may not merge one anyway);
@@ -20,7 +21,9 @@
 #   - the repository is a40-labs/deploy or a40-labs/cloud (a merge there is an apply; a person
 #     always merges, as in the CVE routine);
 #   - the caller did not pass `auto_merge: true`.
-# A PR that Dependabot did not open is skipped silently: the job's `if` never starts it.
+# Leaving a PR also withdraws any auto-merge an earlier run turned on, so a later refusal (a
+# person's push or re-run, a bigger bump) always wins. The merge is bound to the head commit that
+# was checked. A PR that Dependabot did not open is skipped silently: the job's `if` never starts it.
 # The repository must allow auto-merge (Settings → General); GITHUB_TOKEN cannot enqueue a PR on
 # a branch that requires a merge queue, so such a repository should not call this workflow.
 #
@@ -46,8 +49,9 @@ permissions:
 
 jobs:
   gate:
-    # Dependabot opened the PR and Dependabot pushed the commit that started this run.
-    if: github.event.pull_request.user.login == 'dependabot[bot]' && github.actor == 'dependabot[bot]'
+    # Every run on a PR Dependabot opened, including runs a person starts (a push to the branch, a
+    # re-run): those must be refused, and must withdraw an earlier run's auto-merge.
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
     # Our own runners only (runner-policy): not an input, so no caller can pick a hosted one.
     runs-on: a40-runner
     timeout-minutes: 5
@@ -71,6 +75,8 @@ jobs:
           REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number }}
           BASE: ${{ github.event.pull_request.base.ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          ACTOR: ${{ github.actor }}
           TRIGGERING_ACTOR: ${{ github.triggering_actor }}
           UPDATE_TYPE: ${{ steps.meta.outputs.update-type }}
           DEPS: ${{ steps.meta.outputs.dependency-names }}
@@ -82,6 +88,8 @@ jobs:
           marker="<!-- dependabot-patch-merge -->"
           leave() {
             echo "Leaving PR #$PR for a person: $1."
+            armed=$(gh api "repos/$REPO/pulls/$PR" -q '.auto_merge != null')
+            if [ "$armed" = "true" ]; then gh pr merge "$PR" -R "$REPO" --disable-auto; fi
             bodies=$(gh api --paginate "repos/$REPO/issues/$PR/comments?per_page=100" -q '.[].body')
             case "$bodies" in
               *"$marker"*) ;;
@@ -91,7 +99,7 @@ jobs:
             exit 0
           }
 
-          [ "$TRIGGERING_ACTOR" = "dependabot[bot]" ] \
+          [ "$ACTOR" = "dependabot[bot]" ] && [ "$TRIGGERING_ACTOR" = "dependabot[bot]" ] \
             || leave "this run was started by $TRIGGERING_ACTOR, not by Dependabot"
           [ "$UPDATE_TYPE" = "version-update:semver-patch" ] \
             || leave "its largest bump is \`${UPDATE_TYPE:-unknown}\`, not a patch"
@@ -101,12 +109,22 @@ jobs:
           [ "$AUTO_MERGE" = "true" ] \
             || leave "this repository has not switched on auto-merge for patch updates"
 
-          # Every changed file, or none: the listing stops at 3,000 files, so compare counts.
-          changed=$(gh api "repos/$REPO/pulls/$PR" -q '.changed_files')
-          files=$(gh api --paginate "repos/$REPO/pulls/$PR/files?per_page=100" -q '.[].filename')
-          listed=$(printf '%s' "$files" | awk 'NF { n++ } END { print n + 0 }')
+          # The PR as it is now must be the revision this run checked; a newer push starts its own run.
+          live=$(gh api "repos/$REPO/pulls/$PR" -q '"\(.head.sha) \(.base.ref) \(.changed_files)"')
+          read -r live_head live_base changed <<<"$live"
+          if [ "$live_head" != "$HEAD_SHA" ] || [ "$live_base" != "$BASE" ]; then
+            echo "PR #$PR moved on since this run started; the run for its new head decides."
+            exit 0
+          fi
+
+          # Every changed file, or none: the listing stops at 3,000 files, so compare counts. One
+          # line per file record; a rename lists its old path too, so both sides are checked.
+          records=$(gh api --paginate "repos/$REPO/pulls/$PR/files?per_page=100" \
+            -q '.[] | [.filename, (.previous_filename // "")] | @tsv')
+          listed=$(printf '%s' "$records" | awk 'NF { n++ } END { print n + 0 }')
           [ "$listed" = "$changed" ] \
             || leave "only $listed of its $changed changed files could be read"
+          files=$(printf '%s\n' "$records" | tr '\t' '\n')
           case $'\n'"$files" in
             *$'\n'.github/workflows/*) leave "it changes \`.github/workflows/\`, which a person reviews" ;;
           esac
@@ -114,10 +132,10 @@ jobs:
           # Required checks from branch protection AND from rulesets (organisation ones included).
           classic=$(gh api "repos/$REPO/branches/$BASE" -q '(.protection.required_status_checks.contexts // []) | length')
           ruled=$(gh api --paginate "repos/$REPO/rules/branches/$BASE?per_page=100" \
-            -q '[.[] | select(.type == "required_status_checks")] | length' | awk '{ n += $1 } END { print n + 0 }')
+            -q '[.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[]?] | length' | awk '{ n += $1 } END { print n + 0 }')
           [ "$classic" -gt 0 ] || [ "$ruled" -gt 0 ] \
             || leave "\`$BASE\` has no required checks, so auto-merge would merge without CI"
 
           method=$(gh api "repos/$REPO" -q 'if .allow_squash_merge then "--squash" elif .allow_merge_commit then "--merge" else "--rebase" end')
           echo "Patch-only update ($DEPS): turning on auto-merge ($method)."
-          gh pr merge "$PR" -R "$REPO" --auto "$method"
+          gh pr merge "$PR" -R "$REPO" --auto "$method" --match-head-commit "$HEAD_SHA"

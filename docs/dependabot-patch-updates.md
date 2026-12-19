@@ -26,16 +26,21 @@ To move a repository to the left column, add the caller below with `auto_merge: 
 
 ## The workflow leaves a PR for a person when
 
-- a person started the run (a re-run): only a run Dependabot itself started may merge;
+- a person started the run (a re-run, or a push to Dependabot's branch): only a run Dependabot
+  itself started may merge;
 - any bump in it is larger than a patch;
-- it changes `.github/workflows/` (so GitHub Actions bumps are always reviewed);
+- it changes `.github/workflows/`, a rename out of it included (so GitHub Actions bumps are
+  always reviewed);
+- its changed-file list could not be read in full (GitHub lists at most 3,000 files);
 - `main` has no required status checks, from branch protection or from any ruleset;
 - the repository is `deploy` or `cloud`;
 - the caller did not pass `auto_merge: true`.
 
-It says why in one comment on the PR. A PR that Dependabot did not open never starts the job at
-all. Any GitHub read that fails or comes back incomplete (the changed-file list stops at 3,000
-files) fails the job, so nothing is merged on a guess.
+It says why in one comment on the PR, and withdraws any auto-merge an earlier run turned on, so
+a later refusal always wins. Auto-merge is bound to the head commit that was checked; a run that
+finds the PR has moved on leaves the decision to the run for the newer commit. A PR that
+Dependabot did not open never starts the job at all. Any GitHub read that fails fails the job,
+so nothing is merged on a guess.
 
 A repository that calls it must allow auto-merge (Settings → General → Allow auto-merge; every
 A40 repository does today) and must not require a merge queue on `main`: `GITHUB_TOKEN` cannot
@@ -83,7 +88,7 @@ permissions:
 
 jobs:
   merge:
-    if: github.actor == 'dependabot[bot]'
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
     uses: a40-labs/.github/.github/workflows/dependabot-patch-merge.yml@main
     permissions:
       contents: write
