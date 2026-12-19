@@ -8,8 +8,11 @@ setting, and it stays off in every A40 repository: security fixes belong to agen
 which reads the same Dependabot alerts.
 
 A repository that may merge these PRs by itself also carries a thin caller of
-[`dependabot-patch-merge.yml`](../.github/workflows/dependabot-patch-merge.yml), which turns on
-GitHub auto-merge once it has checked the PR, so the PR merges when the required checks pass.
+[`dependabot-patch-merge.yml`](../.github/workflows/dependabot-patch-merge.yml). It checks the PR,
+waits for its required checks, checks it again as it then is, and merges exactly the commit it
+checked (`--match-head-commit`; GitHub refuses the merge if the head moved). It never arms GitHub
+auto-merge, so nothing is left armed for a later push or retarget to ride on, and a newer event on
+the PR cancels a waiting run.
 
 ## Which repositories merge themselves
 
@@ -26,29 +29,28 @@ To move a repository to the left column, add the caller below with `auto_merge: 
 
 ## The workflow leaves a PR for a person when
 
-- a person started the run (a re-run, or a push to Dependabot's branch): only a run Dependabot
-  itself started may merge;
-- any bump in it is larger than a patch;
+- a person started the run (a re-run, a push to Dependabot's branch, an edit): only a run
+  Dependabot itself started may merge;
+- any dependency in it is not positively a patch bump (an unclassified one does not qualify);
 - it changes `.github/workflows/`, a rename out of it included (so GitHub Actions bumps are
   always reviewed);
 - its changed-file list could not be read in full (GitHub lists at most 3,000 files);
-- `main` has no required status checks, from branch protection or from any ruleset;
+- it does not target the default branch, or that branch has no required status checks (branch
+  protection or any ruleset);
+- its required checks fail;
 - the repository is `deploy` or `cloud`;
 - the caller did not pass `auto_merge: true`.
 
-It says why in one comment on the PR, and withdraws any auto-merge an earlier run turned on, so
-a later refusal always wins. Auto-merge is bound to the head commit that was checked; a run that
-finds the PR has moved on leaves the decision to the run for the newer commit. A PR that
-Dependabot did not open never starts the job at all. Any GitHub read that fails fails the job,
-so nothing is merged on a guess.
+It says why in one comment on the PR. A run that finds the PR has moved on (a push, a retarget)
+merges nothing and leaves the decision to the newer run. A PR that Dependabot did not open never
+starts the job at all. Any GitHub read that fails fails the job, and a failed job merges nothing.
 
-A repository that calls it must allow auto-merge (Settings → General → Allow auto-merge; every
-A40 repository does today) and must not require a merge queue on `main`: `GITHUB_TOKEN` cannot
-put a PR in a merge queue.
+The job waits on one of our runners while the PR's CI runs (up to two hours). A repository that
+calls it must not require a merge queue on `main`: the merge is a direct one.
 
 ## A merge it makes starts no workflow
 
-Auto-merge is switched on with `GITHUB_TOKEN`, so `github-actions[bot]` makes the merge and
+The merge uses `GITHUB_TOKEN`, so `github-actions[bot]` makes it and
 GitHub starts no workflow for that push to `main`. A patch bump therefore deploys nothing,
 publishes nothing and rebuilds no image by itself; it goes out with the next merge a person makes.
 
@@ -78,10 +80,15 @@ updates:
 `.github/workflows/dependabot-patch-merge.yml`:
 
 ```yaml
+# Runs a40-labs/.github's patch-merge gate on Dependabot's weekly patch PRs (dependabot.yml beside
+# this folder). It merges only a patch-only PR that leaves workflows alone, after its required
+# checks pass, bound to the commit it checked; anything else gets a comment and waits for a
+# person. a40-labs/.github: docs/dependabot-patch-updates.md
 name: dependabot-patch-merge
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, edited]   # edited: a retarget re-decides
 
 permissions:
   contents: read
@@ -93,6 +100,8 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
+      checks: read
+      statuses: read
     with:
       auto_merge: true
 ```
