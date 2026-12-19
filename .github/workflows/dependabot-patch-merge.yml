@@ -171,33 +171,43 @@ jobs:
               *$'\n'.github/workflows/*) leave "it changes \`.github/workflows/\`, which a person reviews" ;;
             esac
 
-            # Required checks, by name, from branch protection AND from rulesets (organisation ones
-            # included). The wait below needs every one of them, reported and passed.
-            classic=$(gh api "repos/$REPO/branches/$BASE" -q '(.protection.required_status_checks.contexts // [])[]')
+            # Required checks from branch protection AND from rulesets (organisation ones included),
+            # each with the app that must report it (null: any source, as GitHub reads it). The
+            # wait below needs every one of them reported and passed.
+            classic=$(gh api "repos/$REPO/branches/$BASE" -q '.protection.required_status_checks
+              | (.checks // ((.contexts // []) | map({context: ., app_id: null}))) | .[]
+              | {context, app: .app_id}')
             ruled=$(gh api --paginate "repos/$REPO/rules/branches/$BASE?per_page=100" \
-              -q '.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[]?.context')
-            REQUIRED=$(printf '%s\n%s\n' "$classic" "$ruled" | jq -Rsc 'split("\n") | map(select(length > 0)) | unique')
+              -q '.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[]?
+                | {context, app: .integration_id}')
+            REQUIRED=$(printf '%s\n%s\n' "$classic" "$ruled" | jq -sc 'unique')
             [ "$REQUIRED" != "[]" ] \
               || leave "\`$BASE\` has no required checks, so a merge would skip CI"
           }
 
           # One look at the checked commit: "ok" once every required check has reported and passed,
           # "fail: <names>" once any has failed or been cancelled, else "pending". A required check
-          # that has not appeared yet is pending, not missing. Never make this gate itself a
-          # required check: it would wait for itself until the deadline.
+          # that has not appeared yet is pending, not missing. A check run (the latest per app) and
+          # a commit status with the same name must BOTH pass; an app-bound requirement counts only
+          # that app's check runs. Never make this gate itself a required check: it would wait for
+          # itself until the deadline.
           verdict() {
             runs=$(gh api --paginate "repos/$REPO/commits/$HEAD_SHA/check-runs?per_page=100" \
-              -q '.check_runs[] | {name, id, status, conclusion}') || exit 1
+              -q '.check_runs[] | {name, id, status, conclusion, app: .app.id}') || exit 1
             statuses=$(gh api --paginate "repos/$REPO/commits/$HEAD_SHA/status?per_page=100" \
               -q '.statuses[] | {context, state}') || exit 1
             jq -rn --argjson req "$REQUIRED" \
               --slurpfile runs <(printf '%s' "$runs") --slurpfile st <(printf '%s' "$statuses") '
-              ($runs | group_by(.name) | map(max_by(.id)) | map({key: .name, value:
+              ($runs | group_by([.name, .app]) | map(max_by(.id)) | map({name, app, v:
                 (if .status != "completed" then "pending"
-                 elif (.conclusion | IN("success", "neutral", "skipped")) then "ok" else "fail" end)}) | from_entries) as $r
-              | ($st | map({key: .context, value:
-                (if .state == "success" then "ok" elif .state == "pending" then "pending" else "fail" end)}) | from_entries) as $s
-              | [$req[] | {name: ., v: ($r[.] // $s[.] // "pending")}] as $all
+                 elif (.conclusion | IN("success", "neutral", "skipped")) then "ok" else "fail" end)})) as $r
+              | ($st | map({name: .context, v:
+                (if .state == "success" then "ok" elif .state == "pending" then "pending" else "fail" end)})) as $s
+              | [$req[] | . as $q
+                  | ([$r[] | select(.name == $q.context and ($q.app == null or .app == $q.app)) | .v]
+                     + (if $q.app == null then [$s[] | select(.name == $q.context) | .v] else [] end)) as $vs
+                  | {name: $q.context, v: (if any($vs[]; . == "fail") then "fail"
+                      elif ($vs | length) > 0 and all($vs[]; . == "ok") then "ok" else "pending" end)}] as $all
               | ($all | map(select(.v == "fail")) | map(.name)) as $failed
               | if ($failed | length) > 0 then "fail: \($failed | join(", "))"
                 elif all($all[]; .v == "ok") then "ok" else "pending" end'
@@ -210,23 +220,30 @@ jobs:
           # the job's timeout so a stuck wait ends with a comment, not a killed job).
           echo "Patch-only update: waiting for the required checks on $HEAD_SHA: $REQUIRED"
           deadline=$(( $(date +%s) + ${CHECK_DEADLINE_SECONDS:-6000} ))
+          in_time() { [ "$(date +%s)" -lt "$deadline" ] || leave "its required checks did not finish in time"; }
           while :; do
-            v=$(verdict)
-            [ "$v" = pending ] || break
+            while :; do
+              v=$(verdict)
+              [ "$v" = pending ] || break
+              if ! same_pr; then moved_on; fi
+              in_time
+              sleep "${CHECK_INTERVAL_SECONDS:-30}"
+            done
+            # Still the PR this run was started for, before anything is said or decided about it.
             if ! same_pr; then moved_on; fi
-            [ "$(date +%s)" -lt "$deadline" ] || leave "its required checks did not finish in time"
-            sleep "${CHECK_INTERVAL_SECONDS:-30}"
+            [ "$v" = ok ] || leave "its required checks did not pass (${v#fail: })"
+            in_time
+            # Decide again on the PR as it is now. If the required checks changed meanwhile (a new
+            # ruleset), wait for the new set too, within the same deadline.
+            before=$REQUIRED
+            check
+            [ "$REQUIRED" = "$before" ] && break
+            echo "The required checks changed while waiting; now waiting for: $REQUIRED"
           done
-          if [ "$v" != ok ]; then
-            if ! same_pr; then moved_on; fi
-            leave "its required checks did not pass (${v#fail: })"
-          fi
 
-          # Decide again on the PR as it is now. The last read of head and base is the call right
-          # before the merge; the merge itself is bound to the checked head by GitHub
-          # (expectedHeadOid). It is a direct merge mutation, which cannot queue or arm anything:
-          # on a branch that needs a merge queue it simply fails.
-          check
+          # The last read of head and base is the call right before the merge; the merge itself is
+          # bound to the checked head by GitHub (expectedHeadOid). It is a direct merge mutation,
+          # which cannot queue or arm anything: on a branch that needs a merge queue it fails.
           method=$(gh api "repos/$REPO" -q 'if .allow_squash_merge then "SQUASH" elif .allow_merge_commit then "MERGE" else "REBASE" end')
           if ! same_pr; then moved_on; fi
           echo "Required checks passed on $HEAD_SHA: merging ($method)."

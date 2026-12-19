@@ -10,7 +10,8 @@ which reads the same Dependabot alerts.
 A repository that may merge these PRs by itself also carries a thin caller of
 [`dependabot-patch-merge.yml`](../.github/workflows/dependabot-patch-merge.yml). It checks the PR,
 waits until every required check on that commit has reported and passed (a check that has not
-appeared yet is waited for), checks the PR again as it then is, and merges exactly the commit it
+appeared yet is waited for; a check bound to an app counts only that app's runs; a check run and a
+commit status of the same name must both pass; checks a ruleset adds meanwhile are waited for too), checks the PR again as it then is, and merges exactly the commit it
 checked with GitHub's `mergePullRequest` and `expectedHeadOid` (GitHub refuses the merge if the
 head moved). It never arms auto-merge and never queues, so nothing is left for a later push or
 retarget to ride on, and a newer event on the PR cancels a waiting run. The one remaining window

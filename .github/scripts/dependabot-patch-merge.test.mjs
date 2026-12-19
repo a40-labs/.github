@@ -51,7 +51,9 @@ if [ "$1" = api ]; then
       fail FAIL_CHECKS
       n=$(cat "$STUB_DIR/polls" 2>/dev/null || echo 0)
       case "$ep" in */check-runs*) kind=runs ;; *) kind=statuses; echo $((n + 1)) > "$STUB_DIR/polls" ;; esac
-      [ "$n" -ge "\${STUB_SWAP_AT:-1}" ] && [ -f "$STUB_DIR/pr.after.json" ] && mv "$STUB_DIR/pr.after.json" "$STUB_DIR/pr.json"
+      [ "$n" -ge "\${STUB_SWAP_AT:-1}" ] && [ -f "$STUB_DIR/pr.after.json" ] && mv "$STUB_DIR/pr.after.json" "$STUB_DIR/pr.json" \\
+        && { [ ! -f "$STUB_DIR/files.after.json" ] || mv "$STUB_DIR/files.after.json" "$STUB_DIR/files.json"; }
+      [ -f "$STUB_DIR/rules.after.json" ] && mv "$STUB_DIR/rules.after.json" "$STUB_DIR/rules.json"
       last=$(ls "$STUB_DIR" | grep -c "^$kind\\.")
       i=$(( n < last ? n : last - 1 )); f="$kind.$i" ;;
     */rules/branches/*) fail FAIL_RULES; f=rules ;;
@@ -78,6 +80,8 @@ function fixtures(o) {
     branch: o.classic === 0 ? { name: 'main', protected: false }
       : { name: 'main', protection: { required_status_checks: { contexts: Array(o.classic ?? 2).fill('ci') } } },
     rules: o.rules ?? [],
+    ...(o.rulesAfter ? { 'rules.after': o.rulesAfter } : {}),
+    ...(o.filesAfter ? { 'files.after': o.filesAfter } : {}),
     comments: (o.comments ?? []).map(([login, body]) => ({ user: { login }, body })),
     repo: { default_branch: 'main', allow_squash_merge: true, allow_merge_commit: false },
     ...Object.fromEntries(polls.flatMap(([runs, statuses], i) => [
@@ -142,8 +146,41 @@ test('it keeps waiting while a required check is running or has not appeared yet
   assert.equal(r.merges.length, 1, r.out);
 });
 
+const ruleset = (...contexts) => [{ type: 'required_status_checks', parameters: { required_status_checks: contexts.map((c) => (typeof c === 'string' ? { context: c } : c)) } }];
+
+test('required checks added while waiting (a new ruleset) are waited for too', () => {
+  const r = run({}, { classic: 0, rules: ruleset('ci'), rulesAfter: ruleset('ci', 'lint'),
+    polls: [[[ok('ci')], []], [[ok('ci')], []], [[ok('ci'), ok('lint', 2)], []]] });
+  assert.equal(r.status, 0, r.out);
+  assert.match(r.out, /required checks changed/);
+  assert.equal(r.polls, 3, r.out);
+  assert.equal(r.merges.length, 1, r.out);
+});
+
+test('an app-bound requirement counts only that app\'s check runs', () => {
+  // Another app's passing "ci" does not satisfy it; the run waits until the bound app reports.
+  const r = run({}, { classic: 0, rules: ruleset({ context: 'ci', integration_id: 15368 }),
+    polls: [[[{ ...ok('ci'), app: { id: 999 } }], []], [[{ ...ok('ci'), app: { id: 999 } }, { ...ok('ci', 2), app: { id: 15368 } }], []]] });
+  assert.equal(r.status, 0, r.out);
+  assert.equal(r.polls, 2, r.out);
+  assert.equal(r.merges.length, 1, r.out);
+});
+
+test('a passing check run does not hide a failed commit status of the same name', () => {
+  const r = run({}, { polls: [[[ok('ci')], [{ context: 'ci', state: 'failure' }]]] });
+  assert.deepEqual(r.merges, [], r.out);
+  assert.match(r.out, /did not pass \(ci\)/);
+});
+
+test('a pass that arrives after the deadline does not merge', () => {
+  const r = run({ CHECK_DEADLINE_SECONDS: '0' });
+  assert.deepEqual(r.merges, [], r.out);
+  assert.match(r.out, /did not finish in time/);
+});
+
 test('only the latest run of a re-run check counts', () => {
   const r = run({}, { polls: [[[{ name: 'ci', id: 1, status: 'completed', conclusion: 'failure' }, ok('ci', 2)], []]] });
+  assert.equal(r.status, 0, r.out);
   assert.equal(r.merges.length, 1, r.out);
 });
 
@@ -209,7 +246,9 @@ for (const [name, o] of [
   ['a push while the checks ran', { polls: [PENDING, PENDING, PASSED], afterChecks: { head: 'b'.repeat(40), at: 1 } }],
   ['a retarget while the checks ran', { polls: [PENDING, PENDING, PASSED], afterChecks: { base: 'release', at: 1 } }],
   // On the poll that passes: the PR changes after the wait, before the merge call.
-  ['a push just before the merge', { polls: [PENDING, PASSED], afterChecks: { head: 'b'.repeat(40), at: 1 } }],
+  // A push that adds a workflow file lands with the passing poll: the old run must not comment on it.
+  ['a push just before the merge', { polls: [PENDING, PASSED], afterChecks: { head: 'b'.repeat(40), at: 1 },
+    filesAfter: [{ filename: '.github/workflows/new.yml' }] }],
   ['a retarget just before the merge', { polls: [PENDING, PASSED], afterChecks: { base: 'release', at: 1 } }],
 ]) {
   test(`merges nothing and leaves it to the newer run: ${name}`, () => {
